@@ -176,6 +176,9 @@ struct LayoutInferArgs {
   // the vectorizer's width; scalar reducer-root attempts pass one. This is
   // a search option, not operator state or a constraint on inferred layouts.
   int candidate_vector_size_limit = 0;
+
+  // 是否是 紧急救援 fallback, 启动 reduceOp 的 dst -> src 的 layout 推导
+  bool is_fallback = false;
 };
 
 class TileOperator;

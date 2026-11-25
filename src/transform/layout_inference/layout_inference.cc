@@ -1418,6 +1418,7 @@ private:
         uf.Union(first_idx, infer_indices[i]);
       }
     }
+    
     // Additionally, union across buffers that share the same underlying
     // buffer->data (Var). This handles cases like reshape where multiple
     // Buffer objects alias the same storage.
@@ -1465,8 +1466,8 @@ private:
       DLOG(INFO) << "======================= processing component " << root
                  << '\n';
       std::vector<TileOperator> best_infer_list;
-      LayoutMap best_layout_map;
-      AttemptCost best_cost;
+      LayoutMap best_layout_map; // 
+      AttemptCost best_cost; // 代价
       bool has_best = false;
       int best_infer_root = -1;
 

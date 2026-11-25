@@ -1,0 +1,64 @@
+diff --git a/src/target/llvm/codegen_cpu.cc b/src/target/llvm/codegen_cpu.cc
+index 09308a6ebbfd47c78cbfd680b9c67f8aa69b5b95..3665588ed0f421172d50b0f669c8a420b5b69ef6 100644
+--- a/src/target/llvm/codegen_cpu.cc
++++ b/src/target/llvm/codegen_cpu.cc
+@@ -1011,7 +1011,25 @@ void CodeGenCPU::AddStartupFunction() {
+ }
+ 
+ llvm::Value* CodeGenCPU::CreateIntrinsic(const CallNode* op) {
+-  if (op->op.same_as(builtin::tvm_call_packed_lowered())) {
++  const auto* intrinsic = op->op.as<OpNode>();
++  if (intrinsic && intrinsic->name == "tl.tvm_ffi_call_with_result") {
++    // TileLang owns the populated argument array and the result slot.  Return
++    // the raw ABI status so its wrapper can release outputs before propagating
++    // an error, rather than returning early through CheckCallSuccess.
++    TVM_FFI_ICHECK_EQ(op->args.size(), 4U);
++    const auto* name = op->args[0].as<StringImmNode>();
++    TVM_FFI_ICHECK(name);
++    TVM_FFI_ICHECK(op->args[2].dtype() == DataType::Int(32));
++    llvm::Value* args = builder_->CreatePointerCast(
++        MakeValue(op->args[1]), llvmGetPointerTo(t_tvm_ffi_any_, 0));
++    llvm::Value* count = MakeValue(op->args[2]);
++    llvm::Value* result = builder_->CreatePointerCast(
++        MakeValue(op->args[3]), llvmGetPointerTo(t_tvm_ffi_any_, 0));
++    llvm::Value* handle = GetPackedFuncHandle(name->value);
++    return builder_->CreateCall(
++        llvm::FunctionCallee(ftype_tvm_ffi_func_call_, RuntimeTVMFFIFunctionCall()),
++        {handle, args, count, result});
++  } else if (op->op.same_as(builtin::tvm_call_packed_lowered())) {
+     return CreateCallPacked(op);
+   } else if (op->op.same_as(builtin::tvm_call_trace_packed_lowered())) {
+     return CreateCallTracePacked(op);
+diff --git a/src/target/llvm/codegen_llvm.cc b/src/target/llvm/codegen_llvm.cc
+index a0e237500c198ba26d280d1a46468dec3cd6e096..b6a1747706237fa7da0cfaf41fb89bfe686cdab6 100644
+--- a/src/target/llvm/codegen_llvm.cc
++++ b/src/target/llvm/codegen_llvm.cc
+@@ -1396,12 +1396,22 @@ llvm::Value* CodeGenLLVM::CreateIntrinsic(const CallNode* op) {
+     value->addIncoming(else_value, else_value_block);
+     return value;
+   } else if (op->op.same_as(builtin::ret())) {
+-    auto const* val = op->args[0].as<IntImmNode>();
+-    TVM_FFI_ICHECK(val) << "the tirx.ret should be transformed to return zero "
+-                        << "before the llvm code generation.";
+-    TVM_FFI_ICHECK_EQ(val->value, 0) << "the tirx.ret should be transformed to "
+-                                     << "return zero before the llvm code generation.";
+-    builder_->CreateRet(ConstInt32(0));
++    // Packed functions return an int32 ABI status.  Callee-allocated outputs
++    // must also propagate dynamic allocation and result-construction failures.
++    TVM_FFI_ICHECK_EQ(op->args.size(), 1U);
++    llvm::Value* status;
++    const auto* constant = op->args[0].as<IntImmNode>();
++    if (constant && constant->value == 0) {
++      // Preserve the existing success return, regardless of the literal width.
++      status = ConstInt32(0);
++    } else {
++      TVM_FFI_ICHECK(op->args[0].dtype() == DataType::Int(32))
++          << "tirx.ret must be lowered to an int32 ABI status before LLVM code generation.";
++      status = MakeValue(op->args[0]);
++    }
++    TVM_FFI_ICHECK(status->getType() == function_->getReturnType())
++        << "tirx.ret ABI status does not match the function return type.";
++    builder_->CreateRet(status);
+     // LLVM allows exactly one terminator in a single basic block
+     // append a new dummy basic block to avoid error.
+     llvm::BasicBlock* ret_dummy =

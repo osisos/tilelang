@@ -235,6 +235,13 @@ LayoutMap ReduceOpNode::InferLayout(const LayoutInferArgs &layout_args,
              "layout";
       throw LayoutConflictException(oss.str());
     }
+  } else if (
+    level == InferLevel::kFree && 
+    layout_args.is_fallback && 
+    IsFragmentBuffer(src) && IsFragmentBuffer(dst) &&
+  !layout_args.layout_map.count(src) && layout_args.layout_map.count(dst)) {
+    // dst -> src layout inference
+    
   }
   return {};
 }

@@ -47,6 +47,18 @@ Fragment ComputeReducerLayout(const Fragment &src_layout, int dim) {
       ->BindThreadRange(src_layout->ThreadRange());
 }
 
+Optional<Fragment> TryComputeReduceSrcLayout(const Fragment &dst_layout, const Array<PrimExpr> &src_shape, int reduce_dim) {
+  ICHECK_GE(reduce_dim, 0) << "ReduceOp: reduction axis must be non-negative";
+  ICHECK_LT(reduce_dim, src_shape.size()) << "ReduceOp: reduction axis exceeds the source shape rank";
+
+  // 逻辑元素的副本数量
+  auto dst_rep_expr = dst_layout->ReplicateExtent();
+
+  
+  
+
+}
+
 std::optional<int64_t> EvaluateConstantInteger(const PrimExpr &expr) {
   if (const int64_t *constant = as_const_int(expr)) {
     return *constant;
