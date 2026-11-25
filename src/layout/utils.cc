@@ -47,16 +47,52 @@ Fragment ComputeReducerLayout(const Fragment &src_layout, int dim) {
       ->BindThreadRange(src_layout->ThreadRange());
 }
 
-Optional<Fragment> TryComputeReduceSrcLayout(const Fragment &dst_layout, const Array<PrimExpr> &src_shape, int reduce_dim) {
+Optional<Fragment> TryComputeReduceSrcLayout(const Fragment &dst_layout,
+                                             const Array<PrimExpr> &src_shape,
+                                             int reduce_dim) {
   ICHECK_GE(reduce_dim, 0) << "ReduceOp: reduction axis must be non-negative";
-  ICHECK_LT(reduce_dim, src_shape.size()) << "ReduceOp: reduction axis exceeds the source shape rank";
+  ICHECK_LT(reduce_dim, src_shape.size())
+      << "ReduceOp: reduction axis exceeds the source shape rank";
 
   // 逻辑元素的副本数量
   auto dst_rep_expr = dst_layout->ReplicateExtent();
 
-  
-  
+  auto r_ptr = as_const_int(dst_rep_expr);          // 被规约维度的逻辑副本数量
+  auto e_ptr = as_const_int(src_shape[reduce_dim]); // 被规约维度的逻辑元素数量
 
+  if (!r_ptr || !e_ptr) {
+    return std::nullopt;
+  }
+
+  // 计算 每一个线程负责的元素数
+  auto e = *e_ptr;
+  auto r = *r_ptr;
+
+  // 判断整除
+  if (e <= 0 || r <= 0 || e % r != 0) {
+    return std::nullopt;
+  }
+
+  auto chunk = e / r;
+
+  Array<Var> src_vars = MakeLayoutVars(src_shape.size());
+  Array<PrimExpr> dst_args;
+
+  bool is_keepdim = src_shape.size() == dst_layout->InputDim();
+  // TODO: 补下校验
+
+  // 兼容 1D, keep dim = true
+  for (auto i = 0; i < src_shape.size(); ++i) {
+    if (i != reduce_dim) {
+      dst_args.push_back(src_vars[i]);
+    } else {
+      if (is_keepdim) {
+        dst_args.push_back(0);
+      }
+    }
+  }
+
+  
 }
 
 std::optional<int64_t> EvaluateConstantInteger(const PrimExpr &expr) {
