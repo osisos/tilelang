@@ -17,6 +17,7 @@
 #include "../layout/utils.h"
 #include "../op/parallel.h"
 #include "../transform/loop_partition.h"
+#include "backend/common/op/reduce.h"
 #include "builtin.h"
 #include "tir/transforms/ir_utils.h"
 #include "tvm/ir/expr.h"
@@ -235,13 +236,111 @@ LayoutMap ReduceOpNode::InferLayout(const LayoutInferArgs &layout_args,
              "layout";
       throw LayoutConflictException(oss.str());
     }
-  } else if (
-    level == InferLevel::kFree && 
-    layout_args.is_fallback && 
-    IsFragmentBuffer(src) && IsFragmentBuffer(dst) &&
-  !layout_args.layout_map.count(src) && layout_args.layout_map.count(dst)) {
-    // dst -> src layout inference
-    
+  } else if (level == InferLevel::kFree && layout_args.is_fallback &&
+             IsFragmentBuffer(src) && IsFragmentBuffer(dst) &&
+             !layout_args.layout_map.count(src) &&
+             layout_args.layout_map.count(dst)) {
+    // dst -> src layout inference (fallback path)
+    if (this->dim < 0 ||
+        static_cast<size_t>(this->dim) >= src->shape.size()) {
+      return {};
+    }
+    auto orig_dst_layout =
+        layout_args.layout_map.Get(dst).value().as<Fragment>().value();
+    auto src_layout_opt =
+        TryComputeReduceSrcLayout(orig_dst_layout, src->shape, this->dim);
+    if (!src_layout_opt.has_value()) {
+      return {};
+    }
+    Fragment src_layout = src_layout_opt.value();
+    if (!src_layout->ThreadRange().defined()) {
+      src_layout = src_layout->BindThreadRange(layout_args.thread_bounds);
+    }
+
+    // 1. Ensure participating threads fit within CTA thread_bounds.
+    PrimExpr src_threads_expr = src_layout->ThreadExtent();
+    const int64_t *src_threads = as_const_int(src_threads_expr);
+    const int64_t *block_threads =
+        as_const_int(layout_args.thread_bounds->extent);
+    if (!src_threads || !block_threads || *src_threads <= 0 ||
+        *src_threads > *block_threads) {
+      return {};
+    }
+
+    // 2. Pre-check XOR-butterfly AllReduce width and stride power-of-two rules
+    //    so Lower() will never fail CheckAllReduceWidth.
+    {
+      arith::Analyzer step_analyzer;
+      Array<Var> check_vars = MakeLayoutVars(src->shape.size());
+      Map<Var, Range> vmap;
+      Array<PrimExpr> var_exprs;
+      for (size_t i = 0; i < check_vars.size(); ++i) {
+        Range dom = Range::FromMinExtent(make_zero(check_vars[i].dtype()),
+                                         src->shape[i]);
+        step_analyzer.Bind(check_vars[i], dom);
+        vmap.Set(check_vars[i], dom);
+        var_exprs.push_back(check_vars[i]);
+      }
+      std::vector<backend::reduce::ThreadReduceStep> steps;
+      try {
+        auto iter_sum = arith::NormalizeToIterSum(
+            src_layout->ForwardThread(var_exprs, std::nullopt), vmap,
+            &step_analyzer);
+        steps = backend::reduce::CollectThreadReduceSteps(
+            iter_sum, check_vars[this->dim]);
+      } catch (const std::exception &) {
+        return {};
+      }
+      auto is_pow2 = [](int x) { return x > 0 && (x & (x - 1)) == 0; };
+      for (const auto &step : steps) {
+        if (!is_pow2(step.extent) || !is_pow2(step.scale) ||
+            step.ReducingThreads() > *block_threads) {
+          return {};
+        }
+      }
+    }
+
+    // 3. Round-trip verification: projecting src_layout back along `dim` must
+    //    match dst->shape and cover orig_dst_layout.
+    Fragment reducer_layout = ComputeReducerLayout(src_layout, this->dim);
+    Array<PrimExpr> expected_shape = reducer_layout->InputShape();
+    if (dst->shape.size() == src_layout->InputShape().size()) {
+      expected_shape = src_layout->InputShape();
+      expected_shape.Set(dim, make_const(expected_shape[dim].dtype(), 1));
+    }
+    if (dst->shape.size() != expected_shape.size()) {
+      return {};
+    }
+    for (size_t i = 0; i < expected_shape.size(); ++i) {
+      if (!layout_args.analyzer->CanProveEqual(dst->shape[i],
+                                               expected_shape[i])) {
+        return {};
+      }
+    }
+    reducer_layout = Downcast<Fragment>(
+        reducer_layout->Reshape(dst->shape, layout_args.analyzer));
+
+    arith::Analyzer analyzer;
+    if (analyzer.CanProve(orig_dst_layout->ReplicateExtent() >
+                          reducer_layout->ReplicateExtent())) {
+      return {};
+    }
+    Array<Var> idx_vars = MakeLayoutVars(reducer_layout->InputDim());
+    Array<PrimExpr> indices;
+    indices.reserve(idx_vars.size());
+    for (size_t i = 0; i < idx_vars.size(); ++i) {
+      analyzer.Bind(idx_vars[i], Range(0, reducer_layout->InputShape()[i]));
+      indices.push_back(idx_vars[i]);
+    }
+    try {
+      if (!ProveFragmentContains(orig_dst_layout, reducer_layout, indices,
+                                 indices, analyzer)) {
+        return {};
+      }
+    } catch (const std::exception &) {
+      return {};
+    }
+    return {{src, src_layout}};
   }
   return {};
 }

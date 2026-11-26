@@ -243,7 +243,8 @@ public:
   void RunInferStep(int cur_infer_id, InferLevel level, bool update_queue,
                     LayoutMap &layout_map, const LayoutMap &strict_layout_map,
                     std::deque<int> &q, std::vector<bool> &in_queue,
-                    int candidate_vector_size_limit = 0) {
+                    int candidate_vector_size_limit = 0,
+                    bool is_fallback = false) {
     auto num_infer = infer_list_.size();
 
     // Range check for cur_infer_id
@@ -284,7 +285,8 @@ public:
                                                   bind_var_to_expr_,
                                                   false,
                                                   strict_layout_map,
-                                                  candidate_vector_size_limit},
+                                                  candidate_vector_size_limit,
+                                                  is_fallback},
                                   level);
     } catch (const std::bad_optional_access &e) {
       LOG(FATAL) << "bad_optional_access while inferring layout for op "
@@ -520,7 +522,7 @@ public:
 
   void FinishInferQueue(InferLevel level, LayoutMap &layout_map,
                         const LayoutMap &strict_layout_map, std::deque<int> &q,
-                        std::vector<bool> &in_queue) {
+                        std::vector<bool> &in_queue, bool is_fallback = false) {
     auto num_infer = infer_list_.size();
 
     while (!q.empty()) {
@@ -532,7 +534,7 @@ public:
 
       in_queue[cur_infer_id] = false;
       RunInferStep(cur_infer_id, level, true, layout_map, strict_layout_map, q,
-                   in_queue);
+                   in_queue, /*candidate_vector_size_limit=*/0, is_fallback);
     }
   };
 
@@ -1342,7 +1344,8 @@ private:
       int attempt_root, const std::vector<int> &members,
       const LayoutMap &base_layout_map, const LayoutMap &strict_layout_map,
       const std::vector<std::pair<Buffer, Fragment>> &seed_layouts,
-      const LayoutCostModel &cost_model, int candidate_vector_size_limit = 0) {
+      const LayoutCostModel &cost_model, int candidate_vector_size_limit = 0,
+      bool is_fallback = false) {
     auto back_infer_list = BackupInferList();
     LayoutMap tmp_layout_map = base_layout_map;
     // A failed attempt can leave pending propagation work. Keep both the
@@ -1360,15 +1363,32 @@ private:
       // Only the root's first inference receives the candidate cap. Its
       // solved layout is frozen; propagation and later visits use normal args.
       RunInferStep(attempt_root, InferLevel::kFree, true, tmp_layout_map,
-                   strict_layout_map, q, in_queue, candidate_vector_size_limit);
+                   strict_layout_map, q, in_queue, candidate_vector_size_limit,
+                   is_fallback);
       FinishInferQueue(InferLevel::kFree, tmp_layout_map, strict_layout_map, q,
-                       in_queue);
+                       in_queue, is_fallback);
+      if (is_fallback) {
+        // In fallback mode, let ops that already touch a known layout anchor
+        // (e.g. ReduceOps whose dst was solved at kCommon) propagate backwards
+        // before unanchored producers guess free layouts.
+        for (int other : members) {
+          if (other != attempt_root &&
+              HasKnownLayoutAnchor(other, tmp_layout_map)) {
+            RunInferStep(other, InferLevel::kFree, true, tmp_layout_map,
+                         strict_layout_map, q, in_queue,
+                         /*candidate_vector_size_limit=*/0, is_fallback);
+            FinishInferQueue(InferLevel::kFree, tmp_layout_map,
+                             strict_layout_map, q, in_queue, is_fallback);
+          }
+        }
+      }
       for (int other : members) {
         if (other != attempt_root) {
           RunInferStep(other, InferLevel::kFree, true, tmp_layout_map,
-                       strict_layout_map, q, in_queue);
+                       strict_layout_map, q, in_queue,
+                       /*candidate_vector_size_limit=*/0, is_fallback);
           FinishInferQueue(InferLevel::kFree, tmp_layout_map, strict_layout_map,
-                           q, in_queue);
+                           q, in_queue, is_fallback);
         }
       }
     } catch (const LayoutConflictException &e) {
@@ -1535,6 +1555,24 @@ private:
                                        strict_layout_map, seeds, *cost_model);
           if (outcome) {
             adopt(std::move(*outcome), members.front());
+          }
+        }
+      }
+      if (!has_best) {
+        DLOG(INFO) << "[InferInFreeMode] all standard attempts failed; "
+                   << "retrying with fallback inference enabled";
+        for (int attempt_infer_root : members) {
+          auto outcome = RunOneAttempt(
+              attempt_infer_root, members, layout_map, strict_layout_map,
+              /*seed_layouts=*/{}, *cost_model,
+              /*candidate_vector_size_limit=*/0, /*is_fallback=*/true);
+          if (!outcome) {
+            continue;
+          }
+          if (!has_best || outcome->cost.BetterThan(best_cost) ||
+              (!best_cost.BetterThan(outcome->cost) &&
+               attempt_infer_root < best_infer_root)) {
+            adopt(std::move(*outcome), attempt_infer_root);
           }
         }
       }

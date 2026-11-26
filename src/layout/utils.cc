@@ -56,9 +56,10 @@ Optional<Fragment> TryComputeReduceSrcLayout(const Fragment &dst_layout,
 
   // 逻辑元素的副本数量
   auto dst_rep_expr = dst_layout->ReplicateExtent();
+  auto src_dim_expr = src_shape[reduce_dim];
 
-  auto r_ptr = as_const_int(dst_rep_expr);          // 被规约维度的逻辑副本数量
-  auto e_ptr = as_const_int(src_shape[reduce_dim]); // 被规约维度的逻辑元素数量
+  auto r_ptr = as_const_int(dst_rep_expr); // 被规约维度的逻辑副本数量
+  auto e_ptr = as_const_int(src_dim_expr); // 被规约维度的逻辑元素数量
 
   if (!r_ptr || !e_ptr) {
     return std::nullopt;
@@ -76,23 +77,49 @@ Optional<Fragment> TryComputeReduceSrcLayout(const Fragment &dst_layout,
   auto chunk = e / r;
 
   Array<Var> src_vars = MakeLayoutVars(src_shape.size());
-  Array<PrimExpr> dst_args;
+  Array<PrimExpr> dst_args; // dst args 是啥？
 
   bool is_keepdim = src_shape.size() == dst_layout->InputDim();
-  // TODO: 补下校验
+  if (is_keepdim) {
+    if (!is_one(dst_layout->InputShape()[reduce_dim])) {
+      return std::nullopt;
+    }
+  } else if (dst_layout->InputDim() + 1 != src_shape.size()) {
+    return std::nullopt;
+  }
 
   // 兼容 1D, keep dim = true
-  for (auto i = 0; i < src_shape.size(); ++i) {
+  for (int i = 0; i < static_cast<int>(src_shape.size()); ++i) {
     if (i != reduce_dim) {
       dst_args.push_back(src_vars[i]);
     } else {
       if (is_keepdim) {
-        dst_args.push_back(0);
+        dst_args.push_back(make_zero(src_vars[i].dtype()));
       }
     }
   }
 
-  
+  Var reduce_var = src_vars[reduce_dim]; // 规约维度变量
+  PrimExpr rep = FloorDiv(reduce_var, make_const(reduce_var.dtype(), chunk));
+  PrimExpr thread = dst_layout->ForwardThread(dst_args, rep);
+
+  try {
+    Fragment src_layout(src_shape, src_vars, /*forward_index=*/{}, thread,
+                        /*replicate_size=*/Integer(1),
+                        /*replicate_var=*/std::nullopt);
+
+    // TODO: 这里在判定什么？
+    if (dst_layout->ThreadRange().defined()) {
+      src_layout = src_layout->BindThreadRange(dst_layout->ThreadRange());
+    }
+    //  非双射
+    if (!src_layout->DetectInjective()->errors.empty()) {
+      return std::nullopt;
+    }
+    return src_layout;
+  } catch (const std::exception &) {
+    return std::nullopt;
+  }
 }
 
 std::optional<int64_t> EvaluateConstantInteger(const PrimExpr &expr) {
